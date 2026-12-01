@@ -1,0 +1,13 @@
+name: BreachSwapWindow
+version: 1.0.0
+main: com.example.breachswap.BreachSwapPlugin
+api-version: '26.3'
+commands:
+  breachwindow:
+    description: Configure the breach swap window (1-60 ticks) or allowed player
+    usage: /breachwindow <1-60 | player <name>>
+    permission: breachswap.admin
+permissions:
+  breachswap.admin:
+    description: Allows configuring BreachSwapWindow
+    default: op
