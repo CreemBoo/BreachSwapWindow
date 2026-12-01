@@ -1,0 +1,8 @@
+# Allowed username (case-insensitive; supports Bedrock/Geyser prefix like .CreemBoo)
+allowed-player: ".CreemBoo"
+
+# Breach swap window in ticks (1 to 60; 20 ticks = 1 second). Default is 50.
+swap-window-ticks: 50
+
+# Play a subtle sound and crit particle effect when a breach swap lands
+feedback-effects: true
