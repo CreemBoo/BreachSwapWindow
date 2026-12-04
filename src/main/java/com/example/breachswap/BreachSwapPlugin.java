@@ -45,6 +45,8 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
     private final Set<UUID> applyingBonus = new HashSet<>();
     // Highest Y reached since last touching the ground (survives wind charge launches)
     private final Map<UUID, Double> peakY = new HashMap<>();
+    // Last real fall seen in the air: {blocks fallen, tick}. Covers late-registered hits/swaps.
+    private final Map<UUID, double[]> fallMemory = new HashMap<>();
 
     @Override
     public void onEnable() {
@@ -55,7 +57,6 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
             cmd.setExecutor(this);
             cmd.setTabCompleter(this);
         }
-        // Track peak height every tick for the allowed player
         Bukkit.getScheduler().runTaskTimer(this, this::trackFall, 1L, 1L);
     }
 
@@ -85,7 +86,7 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         return ench == null ? 0 : item.getEnchantmentLevel(ench);
     }
 
-    // ---------- Fall tracking (works with wind charges and Bedrock/Geyser) ----------
+    // ---------- Fall tracking (wind charges, Bedrock/Geyser, laggy registration) ----------
 
     private void trackFall() {
         for (Player player : Bukkit.getOnlinePlayers()) {
@@ -98,7 +99,12 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
                     || player.isFlying() || player.isGliding()) {
                 peakY.put(id, y);
             } else {
-                peakY.merge(id, y, (a, b) -> Math.max(a, b));
+                double peak = Math.max(peakY.getOrDefault(id, y), y);
+                peakY.put(id, peak);
+                double fall = peak - y;
+                if (fall > 1.5) {
+                    fallMemory.put(id, new double[]{fall, Bukkit.getCurrentTick()});
+                }
             }
         }
     }
@@ -109,17 +115,29 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         return below.getBlock().getType().isSolid();
     }
 
-    /** Blocks fallen: the larger of the server's counter and our own peak-height tracking. */
+    /** Blocks fallen: the largest of the server counter, our peak tracking, and the recent fall memory. */
     private double fallDistance(Player player) {
+        UUID id = player.getUniqueId();
         double currentY = player.getLocation().getY();
-        double peak = peakY.getOrDefault(player.getUniqueId(), currentY);
+        double peak = peakY.getOrDefault(id, currentY);
         double tracked = Math.max(0.0, peak - currentY);
-        return Math.max(player.getFallDistance(), tracked);
+
+        double remembered = 0.0;
+        double[] mem = fallMemory.get(id);
+        if (mem != null) {
+            int age = Bukkit.getCurrentTick() - (int) mem[1];
+            if (age <= getConfig().getInt("fall-memory-ticks", 10)) {
+                remembered = mem[0];
+            }
+        }
+        return Math.max(player.getFallDistance(), Math.max(tracked, remembered));
     }
 
     private void resetFall(Player player) {
+        UUID id = player.getUniqueId();
         player.setFallDistance(0f);
-        peakY.put(player.getUniqueId(), player.getLocation().getY());
+        peakY.put(id, player.getLocation().getY());
+        fallMemory.remove(id);
     }
 
     @EventHandler
@@ -129,6 +147,7 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         reachHits.remove(id);
         applyingBonus.remove(id);
         peakY.remove(id);
+        fallMemory.remove(id);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -262,17 +281,10 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         }
 
         if (debug()) {
-            double y = attacker.getLocation().getY();
-            double peak = peakY.getOrDefault(attacker.getUniqueId(), y);
             attacker.sendMessage("§7[BreachSwap] fall=" + String.format("%.1f", fall)
                     + " density=" + densityLevel + " breach=" + breachLevel
                     + " mace dmg=" + String.format("%.1f", maceDamage)
                     + " extra=" + String.format("%.1f", total));
-            attacker.sendMessage("§7[BreachSwap] tracking: y=" + String.format("%.1f", y)
-                    + " peak=" + String.format("%.1f", peak)
-                    + " serverFall=" + String.format("%.1f", attacker.getFallDistance())
-                    + " vy=" + String.format("%.2f", attacker.getVelocity().getY())
-                    + " solidBelow=" + onSolidGround(attacker));
         }
 
         if (total > 0.05) {
@@ -404,6 +416,8 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         } finally {
             applyingBonus.remove(id);
         }
+        // The remembered fall is spent, so it can't power a second swap
+        fallMemory.remove(id);
 
         if (getConfig().getBoolean("feedback-effects", true)) {
             target.getWorld().spawnParticle(Particle.CRIT, target.getLocation().add(0, 1, 0), 10, 0.3, 0.3, 0.3, 0.1);
