@@ -1,10 +1,12 @@
 package com.example.breachswap;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.Particle;
 import org.bukkit.Sound;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
+import org.bukkit.attribute.AttributeModifier;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
@@ -17,6 +19,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.player.PlayerItemHeldEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -30,9 +33,11 @@ import java.util.UUID;
 public class BreachSwapPlugin extends JavaPlugin implements Listener, TabCompleter {
 
     private record PendingHit(LivingEntity target, double baseDamage, int tick) {}
+    private record ReachHit(LivingEntity target, double spearDamage, int tick) {}
 
     private final Map<UUID, PendingHit> recentHits = new HashMap<>();
-    // Players whose bonus hit is being applied right now (prevents re-triggering)
+    private final Map<UUID, ReachHit> reachHits = new HashMap<>();
+    // Players whose extra damage is being applied right now (prevents re-triggering)
     private final Set<UUID> applyingBonus = new HashSet<>();
 
     @Override
@@ -56,10 +61,16 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         return Math.max(1, Math.min(60, raw));
     }
 
+    private int getReachWindowTicks() {
+        int raw = getConfig().getInt("reach-window-ticks", 40);
+        return Math.max(1, Math.min(100, raw));
+    }
+
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
         UUID id = event.getPlayer().getUniqueId();
         recentHits.remove(id);
+        reachHits.remove(id);
         applyingBonus.remove(id);
     }
 
@@ -72,15 +83,33 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
 
         ItemStack weapon = player.getInventory().getItemInMainHand();
         String typeName = weapon.getType().name();
+        UUID id = player.getUniqueId();
 
-        // Track melee hits from swords or axes
+        // Spear: track hits landed from long range for the reach swap
+        if (typeName.endsWith("_SPEAR")) {
+            if (!getConfig().getBoolean("reach-swap-enabled", true)) return;
+            double minDistance = getConfig().getDouble("reach-min-distance", 3.5);
+            double distance = player.getLocation().distance(target.getLocation());
+            if (distance >= minDistance) {
+                reachHits.put(id, new ReachHit(target, event.getDamage(), Bukkit.getCurrentTick()));
+            }
+            return;
+        }
+
+        // Sword hits and axe hits are tracked for the mace swap
         if (!typeName.endsWith("_SWORD") && !typeName.endsWith("_AXE")) return;
 
-        recentHits.put(player.getUniqueId(), new PendingHit(
-                target,
-                event.getDamage(),
-                Bukkit.getCurrentTick()
-        ));
+        // Sword hit disables a blocking shield no matter what
+        if (typeName.endsWith("_SWORD")
+                && getConfig().getBoolean("shield-disable-enabled", true)
+                && target instanceof Player victim
+                && victim.isBlocking()) {
+            victim.setCooldown(Material.SHIELD, Math.max(1, getConfig().getInt("shield-disable-ticks", 100)));
+            victim.clearActiveItem();
+            victim.getWorld().playSound(victim.getLocation(), Sound.ITEM_SHIELD_BREAK, 1.0f, 1.0f);
+        }
+
+        recentHits.put(id, new PendingHit(target, event.getDamage(), Bukkit.getCurrentTick()));
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -88,34 +117,126 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         Player player = event.getPlayer();
         if (!isAllowedPlayer(player)) return;
 
-        PendingHit hit = recentHits.remove(player.getUniqueId());
-        if (hit == null) return;
+        UUID id = player.getUniqueId();
+        int now = Bukkit.getCurrentTick();
 
-        int maxTicks = getClampedWindowTicks();
-        int elapsed = Bukkit.getCurrentTick() - hit.tick();
-        if (elapsed < 0 || elapsed > maxTicks) return;
+        PendingHit hit = recentHits.remove(id);
+        ReachHit reach = reachHits.get(id);
 
         ItemStack newItem = player.getInventory().getItem(event.getNewSlot());
-        if (newItem == null || !newItem.getType().name().equals("MACE")) return;
+        if (newItem == null) return;
 
-        int breachLevel = newItem.getEnchantmentLevel(Enchantment.BREACH);
-        if (breachLevel <= 0) return;
+        String newType = newItem.getType().name();
+        boolean isMace = newType.equals("MACE");
+        boolean isSword = newType.endsWith("_SWORD");
 
-        LivingEntity target = hit.target();
-        if (!target.isValid() || target.isDead()) return;
+        // Sword/axe hit -> swap to mace: breach + density bonuses
+        if (hit != null && isMace) {
+            int elapsed = now - hit.tick();
+            if (elapsed >= 0 && elapsed <= getClampedWindowTicks()) {
+                applyMaceSwap(player, hit.target(), hit.baseDamage(), newItem);
+            }
+        }
 
-        applyBreachBonus(player, target, hit.baseDamage(), breachLevel);
+        // Spear reach hit -> swap to sword or mace: take that weapon's damage
+        if (reach != null && (isMace || isSword)) {
+            int elapsed = now - reach.tick();
+            if (elapsed >= 0 && elapsed <= getReachWindowTicks()) {
+                reachHits.remove(id);
+                applyReachSwap(player, reach, newItem, isMace);
+            } else if (elapsed > getReachWindowTicks()) {
+                reachHits.remove(id);
+            }
+        }
     }
 
-    private void applyBreachBonus(Player attacker, LivingEntity target, double baseDamage, int breachLevel) {
-        if (baseDamage <= 0) return;
+    private void applyMaceSwap(Player attacker, LivingEntity target, double baseDamage, ItemStack mace) {
+        if (!target.isValid() || target.isDead()) return;
+
+        double total = 0.0;
+
+        int breachLevel = mace.getEnchantmentLevel(Enchantment.BREACH);
+        if (breachLevel > 0) {
+            total += breachRawBonus(target, baseDamage, breachLevel);
+        }
+
+        if (getConfig().getBoolean("density-swap-enabled", true)) {
+            int densityLevel = mace.getEnchantmentLevel(Enchantment.DENSITY);
+            total += densityBonus(densityLevel, attacker.getFallDistance());
+        }
+
+        if (total > 0.05) {
+            dealExtra(attacker, target, total);
+        }
+    }
+
+    private void applyReachSwap(Player attacker, ReachHit reach, ItemStack newItem, boolean isMace) {
+        LivingEntity target = reach.target();
+        if (!target.isValid() || target.isDead()) return;
+
+        double weaponDamage = weaponDamage(attacker, newItem, isMace);
+        double total = weaponDamage - reach.spearDamage();
+
+        if (isMace) {
+            int breachLevel = newItem.getEnchantmentLevel(Enchantment.BREACH);
+            if (breachLevel > 0) {
+                total += breachRawBonus(target, weaponDamage, breachLevel);
+            }
+        }
+
+        if (total > 0.05) {
+            dealExtra(attacker, target, total);
+        }
+    }
+
+    /** Damage the item would deal in a normal hit (attribute damage + sharpness, plus mace smash/density). */
+    private double weaponDamage(Player player, ItemStack item, boolean isMace) {
+        double damage = 1.0; // player's bare-hand base
+        var modifiers = item.getType().getDefaultAttributeModifiers(EquipmentSlot.HAND).get(Attribute.ATTACK_DAMAGE);
+        for (AttributeModifier mod : modifiers) {
+            if (mod.getOperation() == AttributeModifier.Operation.ADD_NUMBER) {
+                damage += mod.getAmount();
+            }
+        }
+
+        int sharpness = item.getEnchantmentLevel(Enchantment.SHARPNESS);
+        if (sharpness > 0) {
+            damage += 1.0 + 0.5 * (sharpness - 1);
+        }
+
+        if (isMace) {
+            double fall = player.getFallDistance();
+            damage += smashBonus(fall);
+            damage += densityBonus(item.getEnchantmentLevel(Enchantment.DENSITY), fall);
+        }
+        return damage;
+    }
+
+    /** Vanilla mace smash bonus: 4/block for first 3, 2/block for next 5, 1/block after. */
+    private double smashBonus(double fall) {
+        if (fall <= 1.5) return 0.0;
+        double bonus = 4.0 * Math.min(fall, 3.0);
+        bonus += 2.0 * Math.max(0.0, Math.min(fall - 3.0, 5.0));
+        bonus += 1.0 * Math.max(0.0, fall - 8.0);
+        return bonus;
+    }
+
+    /** Density adds 0.5 damage per block fallen per level. */
+    private double densityBonus(int level, double fall) {
+        if (level <= 0 || fall <= 1.5) return 0.0;
+        return 0.5 * level * fall;
+    }
+
+    /** Extra pre-armor damage so the post-armor result equals the breach gain. Returns 0 if none. */
+    private double breachRawBonus(LivingEntity target, double baseDamage, int breachLevel) {
+        if (baseDamage <= 0) return 0.0;
 
         AttributeInstance armorAttr = target.getAttribute(Attribute.ARMOR);
         AttributeInstance toughnessAttr = target.getAttribute(Attribute.ARMOR_TOUGHNESS);
 
         double armor = armorAttr != null ? armorAttr.getValue() : 0.0;
         double toughness = toughnessAttr != null ? toughnessAttr.getValue() : 0.0;
-        if (armor <= 0) return;
+        if (armor <= 0) return 0.0;
 
         double normalDamage = calcArmorDamage(baseDamage, armor, toughness);
 
@@ -124,19 +245,21 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         double breachedDamage = calcArmorDamage(baseDamage, armor * effectiveness, toughness);
 
         double bonusDamage = breachedDamage - normalDamage;
-        if (bonusDamage <= 0.05) return;
+        if (bonusDamage <= 0.05) return 0.0;
 
         // damage() applies armor again, so scale up to land the intended post-armor bonus
         double armorFactor = normalDamage / baseDamage;
-        if (armorFactor <= 0) return;
-        double rawBonus = bonusDamage / armorFactor;
+        if (armorFactor <= 0) return 0.0;
+        return bonusDamage / armorFactor;
+    }
 
+    private void dealExtra(Player attacker, LivingEntity target, double rawDamage) {
         UUID id = attacker.getUniqueId();
         applyingBonus.add(id);
         try {
             int previousNoDamageTicks = target.getNoDamageTicks();
             target.setNoDamageTicks(0);
-            target.damage(rawBonus, attacker);
+            target.damage(rawDamage, attacker);
             target.setNoDamageTicks(previousNoDamageTicks);
         } finally {
             applyingBonus.remove(id);
@@ -193,4 +316,4 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         }
         return List.of();
     }
-}
+                    }
