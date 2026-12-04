@@ -20,6 +20,7 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.player.PlayerItemHeldEvent;
+import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
@@ -42,6 +43,8 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
     private final Map<UUID, ReachHit> reachHits = new HashMap<>();
     // Players whose extra damage is being applied right now (prevents re-triggering)
     private final Set<UUID> applyingBonus = new HashSet<>();
+    // Highest Y reached since last touching the ground (survives wind charge launches)
+    private final Map<UUID, Double> peakY = new HashMap<>();
 
     @Override
     public void onEnable() {
@@ -80,12 +83,44 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         return ench == null ? 0 : item.getEnchantmentLevel(ench);
     }
 
+    // ---------- Fall tracking (works with wind charges) ----------
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onMove(PlayerMoveEvent event) {
+        Player player = event.getPlayer();
+        if (!isAllowedPlayer(player)) return;
+
+        double y = event.getTo().getY();
+        UUID id = player.getUniqueId();
+
+        if (player.isOnGround() || player.isInWater() || player.isClimbing()
+                || player.isFlying() || player.isGliding()) {
+            peakY.put(id, y);
+        } else {
+            peakY.merge(id, y, (a, b) -> Math.max(a, b));
+        }
+    }
+
+    /** Blocks fallen: the larger of the server's counter and our own peak-height tracking. */
+    private double fallDistance(Player player) {
+        double currentY = player.getLocation().getY();
+        double peak = peakY.getOrDefault(player.getUniqueId(), currentY);
+        double tracked = Math.max(0.0, peak - currentY);
+        return Math.max(player.getFallDistance(), tracked);
+    }
+
+    private void resetFall(Player player) {
+        player.setFallDistance(0f);
+        peakY.put(player.getUniqueId(), player.getLocation().getY());
+    }
+
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
         UUID id = event.getPlayer().getUniqueId();
         recentHits.remove(id);
         reachHits.remove(id);
         applyingBonus.remove(id);
+        peakY.remove(id);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -200,7 +235,7 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
     private void applyMaceSwap(Player attacker, LivingEntity target, double baseDamage, ItemStack mace) {
         if (!target.isValid() || target.isDead()) return;
 
-        double fall = attacker.getFallDistance();
+        double fall = fallDistance(attacker);
         int breachLevel = enchantLevel(mace, "breach");
         int densityLevel = enchantLevel(mace, "density");
 
@@ -272,7 +307,7 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
 
         Vector v = player.getVelocity();
         player.setVelocity(new Vector(v.getX(), boost, v.getZ()));
-        player.setFallDistance(0f);
+        resetFall(player);
 
         if (debug()) {
             player.sendMessage("§7[BreachSwap] wind burst " + level + " launch=" + String.format("%.2f", boost));
@@ -295,7 +330,7 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         }
 
         if (isMace) {
-            double fall = player.getFallDistance();
+            double fall = fallDistance(player);
             damage += smashBonus(fall);
             damage += densityBonus(enchantLevel(item, "density"), fall);
         }
@@ -406,4 +441,4 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         }
         return List.of();
     }
-                                        }
+}
