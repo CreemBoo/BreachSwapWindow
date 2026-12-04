@@ -1,6 +1,7 @@
 package com.example.breachswap;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.Particle;
@@ -20,7 +21,6 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.player.PlayerItemHeldEvent;
-import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
@@ -55,6 +55,8 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
             cmd.setExecutor(this);
             cmd.setTabCompleter(this);
         }
+        // Track peak height every tick for the allowed player
+        Bukkit.getScheduler().runTaskTimer(this, this::trackFall, 1L, 1L);
     }
 
     private boolean isAllowedPlayer(Player player) {
@@ -83,22 +85,28 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         return ench == null ? 0 : item.getEnchantmentLevel(ench);
     }
 
-    // ---------- Fall tracking (works with wind charges) ----------
+    // ---------- Fall tracking (works with wind charges and Bedrock/Geyser) ----------
 
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onMove(PlayerMoveEvent event) {
-        Player player = event.getPlayer();
-        if (!isAllowedPlayer(player)) return;
+    private void trackFall() {
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (!isAllowedPlayer(player)) continue;
 
-        double y = event.getTo().getY();
-        UUID id = player.getUniqueId();
+            UUID id = player.getUniqueId();
+            double y = player.getLocation().getY();
 
-        if (player.isOnGround() || player.isInWater() || player.isClimbing()
-                || player.isFlying() || player.isGliding()) {
-            peakY.put(id, y);
-        } else {
-            peakY.merge(id, y, (a, b) -> Math.max(a, b));
+            if (onSolidGround(player) || player.isInWater() || player.isClimbing()
+                    || player.isFlying() || player.isGliding()) {
+                peakY.put(id, y);
+            } else {
+                peakY.merge(id, y, (a, b) -> Math.max(a, b));
+            }
         }
+    }
+
+    /** Checks for a solid block just under the player's feet (doesn't trust the client's ground flag). */
+    private boolean onSolidGround(Player player) {
+        Location below = player.getLocation().clone().subtract(0, 0.1, 0);
+        return below.getBlock().getType().isSolid();
     }
 
     /** Blocks fallen: the larger of the server's counter and our own peak-height tracking. */
@@ -254,10 +262,17 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         }
 
         if (debug()) {
+            double y = attacker.getLocation().getY();
+            double peak = peakY.getOrDefault(attacker.getUniqueId(), y);
             attacker.sendMessage("§7[BreachSwap] fall=" + String.format("%.1f", fall)
                     + " density=" + densityLevel + " breach=" + breachLevel
                     + " mace dmg=" + String.format("%.1f", maceDamage)
                     + " extra=" + String.format("%.1f", total));
+            attacker.sendMessage("§7[BreachSwap] tracking: y=" + String.format("%.1f", y)
+                    + " peak=" + String.format("%.1f", peak)
+                    + " serverFall=" + String.format("%.1f", attacker.getFallDistance())
+                    + " vy=" + String.format("%.2f", attacker.getVelocity().getY())
+                    + " solidBelow=" + onSolidGround(attacker));
         }
 
         if (total > 0.05) {
