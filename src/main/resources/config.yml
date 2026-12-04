@@ -14,6 +14,9 @@ shield-disable-ticks: 100
 # Density mace swap: deals the mace's full smash damage (fall + density)
 density-swap-enabled: true
 
+# How long a landed fall still counts for a late hit/swap (20 ticks = 1 second)
+fall-memory-ticks: 10
+
 # Wind Burst: launch upward on a mace swap (base + per-level velocity)
 windburst-enabled: true
 windburst-base: 0.9
@@ -23,7 +26,7 @@ windburst-per-level: 0.3
 reach-swap-enabled: true
 reach-min-distance: 3.5   # measured centre-to-centre; ~4 blocks in practice
 reach-window-ticks: 40    # 1 to 100
-reach-ignore-lunge: false  # cancel Lunge's forward dash on your spear hits
+reach-ignore-lunge: true  # cancel Lunge's forward dash on your spear hits
 
 # Prints what the plugin sees in chat on each hit/swap. Set false when done testing.
 debug: true
