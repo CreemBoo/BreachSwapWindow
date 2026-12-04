@@ -1,8 +1,20 @@
 # Allowed username (case-insensitive; supports Bedrock/Geyser prefix like .CreemBoo)
 allowed-player: ".CreemBoo"
 
-# Breach swap window in ticks (1 to 60; 20 ticks = 1 second). Default is 50.
+# Sword/axe -> mace swap window in ticks (1 to 60; 20 ticks = 1 second)
 swap-window-ticks: 50
 
-# Play a subtle sound and crit particle effect when a breach swap lands
+# Play a subtle sound and crit particle effect when a swap bonus lands
 feedback-effects: true
+
+# A sword hit disables a blocking player's shield (even if the hit was blocked)
+shield-disable-enabled: true
+shield-disable-ticks: 100
+
+# Density mace bonus when swapping from a sword/axe hit
+density-swap-enabled: true
+
+# Spear reach swap: spear hit from far away, then swap to a sword or mace
+reach-swap-enabled: true
+reach-min-distance: 3.5   # measured centre-to-centre; ~4 blocks in practice
+reach-window-ticks: 40    # 1 to 100
