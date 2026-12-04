@@ -2,7 +2,9 @@ package com.example.breachswap;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
 import org.bukkit.Particle;
+import org.bukkit.Registry;
 import org.bukkit.Sound;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
@@ -22,6 +24,7 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.util.Vector;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -66,6 +69,17 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         return Math.max(1, Math.min(100, raw));
     }
 
+    private boolean debug() {
+        return getConfig().getBoolean("debug", false);
+    }
+
+    /** Looks an enchantment up by its vanilla key so a renamed constant can't break the build. */
+    private int enchantLevel(ItemStack item, String key) {
+        if (item == null) return 0;
+        Enchantment ench = Registry.ENCHANTMENT.get(NamespacedKey.minecraft(key));
+        return ench == null ? 0 : item.getEnchantmentLevel(ench);
+    }
+
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
         UUID id = event.getPlayer().getUniqueId();
@@ -85,11 +99,20 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         String typeName = weapon.getType().name();
         UUID id = player.getUniqueId();
 
-        // Spear: track hits landed from long range for the reach swap
+        // Spear: track long-range hits for the reach swap, and ignore Lunge's dash
         if (typeName.endsWith("_SPEAR")) {
             if (!getConfig().getBoolean("reach-swap-enabled", true)) return;
+
+            if (getConfig().getBoolean("reach-ignore-lunge", true) && enchantLevel(weapon, "lunge") > 0) {
+                cancelLunge(player);
+            }
+
             double minDistance = getConfig().getDouble("reach-min-distance", 3.5);
             double distance = player.getLocation().distance(target.getLocation());
+            if (debug()) {
+                player.sendMessage("§7[BreachSwap] spear hit, distance=" + String.format("%.1f", distance)
+                        + " (needs " + minDistance + ")");
+            }
             if (distance >= minDistance) {
                 reachHits.put(id, new ReachHit(target, event.getDamage(), Bukkit.getCurrentTick()));
             }
@@ -110,6 +133,21 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         }
 
         recentHits.put(id, new PendingHit(target, event.getDamage(), Bukkit.getCurrentTick()));
+        if (debug()) {
+            player.sendMessage("§7[BreachSwap] melee hit tracked, base damage="
+                    + String.format("%.1f", event.getDamage()));
+        }
+    }
+
+    /** Wipes Lunge's forward dash by zeroing horizontal speed for a few ticks after the hit. */
+    private void cancelLunge(Player player) {
+        for (int delay = 1; delay <= 3; delay++) {
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                if (!player.isOnline()) return;
+                Vector v = player.getVelocity();
+                player.setVelocity(new Vector(0, v.getY(), 0));
+            }, delay);
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -130,11 +168,20 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         boolean isMace = newType.equals("MACE");
         boolean isSword = newType.endsWith("_SWORD");
 
-        // Sword/axe hit -> swap to mace: breach + density bonuses
+        if (isMace && debug()) {
+            player.sendMessage("§7[BreachSwap] swapped to mace: melee hit tracked=" + (hit != null)
+                    + (hit != null ? ", ticks since hit=" + (now - hit.tick()) : "")
+                    + ", reach hit tracked=" + (reach != null));
+        }
+
+        // Sword/axe hit -> swap to mace: breach + density + wind burst
         if (hit != null && isMace) {
             int elapsed = now - hit.tick();
             if (elapsed >= 0 && elapsed <= getClampedWindowTicks()) {
                 applyMaceSwap(player, hit.target(), hit.baseDamage(), newItem);
+            } else if (debug()) {
+                player.sendMessage("§7[BreachSwap] too slow: " + elapsed + " ticks (max "
+                        + getClampedWindowTicks() + ")");
             }
         }
 
@@ -153,21 +200,36 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
     private void applyMaceSwap(Player attacker, LivingEntity target, double baseDamage, ItemStack mace) {
         if (!target.isValid() || target.isDead()) return;
 
+        double fall = attacker.getFallDistance();
+        int breachLevel = enchantLevel(mace, "breach");
+        int densityLevel = enchantLevel(mace, "density");
+
+        double maceDamage = weaponDamage(attacker, mace, true);
+        double effectiveBase = baseDamage;
         double total = 0.0;
 
-        int breachLevel = mace.getEnchantmentLevel(Enchantment.BREACH);
-        if (breachLevel > 0) {
-            total += breachRawBonus(target, baseDamage, breachLevel);
+        // Density mace: deal the mace's full smash damage (fall bonus + density) minus the sword hit
+        if (densityLevel > 0 && getConfig().getBoolean("density-swap-enabled", true)) {
+            total += Math.max(0.0, maceDamage - baseDamage);
+            effectiveBase = Math.max(baseDamage, maceDamage);
         }
 
-        if (getConfig().getBoolean("density-swap-enabled", true)) {
-            int densityLevel = mace.getEnchantmentLevel(Enchantment.DENSITY);
-            total += densityBonus(densityLevel, attacker.getFallDistance());
+        if (breachLevel > 0) {
+            total += breachRawBonus(target, effectiveBase, breachLevel);
+        }
+
+        if (debug()) {
+            attacker.sendMessage("§7[BreachSwap] fall=" + String.format("%.1f", fall)
+                    + " density=" + densityLevel + " breach=" + breachLevel
+                    + " mace dmg=" + String.format("%.1f", maceDamage)
+                    + " extra=" + String.format("%.1f", total));
         }
 
         if (total > 0.05) {
             dealExtra(attacker, target, total);
         }
+
+        windBurst(attacker, mace);
     }
 
     private void applyReachSwap(Player attacker, ReachHit reach, ItemStack newItem, boolean isMace) {
@@ -178,14 +240,42 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         double total = weaponDamage - reach.spearDamage();
 
         if (isMace) {
-            int breachLevel = newItem.getEnchantmentLevel(Enchantment.BREACH);
+            int breachLevel = enchantLevel(newItem, "breach");
             if (breachLevel > 0) {
                 total += breachRawBonus(target, weaponDamage, breachLevel);
             }
         }
 
+        if (debug()) {
+            attacker.sendMessage("§7[BreachSwap] reach swap: weapon dmg=" + String.format("%.1f", weaponDamage)
+                    + " spear dmg=" + String.format("%.1f", reach.spearDamage())
+                    + " extra=" + String.format("%.1f", total));
+        }
+
         if (total > 0.05) {
             dealExtra(attacker, target, total);
+        }
+
+        if (isMace) {
+            windBurst(attacker, newItem);
+        }
+    }
+
+    /** Launches the player upward based on the mace's Wind Burst level. */
+    private void windBurst(Player player, ItemStack mace) {
+        if (!getConfig().getBoolean("windburst-enabled", true)) return;
+        int level = enchantLevel(mace, "wind_burst");
+        if (level <= 0) return;
+
+        double boost = getConfig().getDouble("windburst-base", 0.9)
+                + getConfig().getDouble("windburst-per-level", 0.3) * level;
+
+        Vector v = player.getVelocity();
+        player.setVelocity(new Vector(v.getX(), boost, v.getZ()));
+        player.setFallDistance(0f);
+
+        if (debug()) {
+            player.sendMessage("§7[BreachSwap] wind burst " + level + " launch=" + String.format("%.2f", boost));
         }
     }
 
@@ -199,7 +289,7 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
             }
         }
 
-        int sharpness = item.getEnchantmentLevel(Enchantment.SHARPNESS);
+        int sharpness = enchantLevel(item, "sharpness");
         if (sharpness > 0) {
             damage += 1.0 + 0.5 * (sharpness - 1);
         }
@@ -207,7 +297,7 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         if (isMace) {
             double fall = player.getFallDistance();
             damage += smashBonus(fall);
-            damage += densityBonus(item.getEnchantmentLevel(Enchantment.DENSITY), fall);
+            damage += densityBonus(enchantLevel(item, "density"), fall);
         }
         return damage;
     }
@@ -316,4 +406,4 @@ public class BreachSwapPlugin extends JavaPlugin implements Listener, TabComplet
         }
         return List.of();
     }
-                    }
+                                        }
